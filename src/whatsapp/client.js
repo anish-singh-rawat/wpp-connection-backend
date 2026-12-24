@@ -20,6 +20,41 @@ const logger = require('../utils/logger');
 const P = require('pino');
 const baileysLogger = P({ level: 'silent' });
 
+const FALLBACK_WA_VERSION = [2, 3000, 1043857760];
+const VERSION_TTL_MS = 6 * 60 * 60 * 1000;
+let cachedVersion = null;
+let cachedVersionAt = 0;
+let versionFetchPromise = null;
+
+async function getLatestVersionCached() {
+  if (cachedVersion && Date.now() - cachedVersionAt < VERSION_TTL_MS) {
+    return cachedVersion;
+  }
+  if (!versionFetchPromise) {
+    versionFetchPromise = Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Version fetch timeout')), 1500)),
+    ])
+      .then(({ version }) => {
+        cachedVersion = version || FALLBACK_WA_VERSION;
+        cachedVersionAt = Date.now();
+        return cachedVersion;
+      })
+      .catch(() => {
+        if (!cachedVersion) cachedVersion = FALLBACK_WA_VERSION;
+        return cachedVersion;
+      })
+      .finally(() => {
+        versionFetchPromise = null;
+      });
+  }
+  return versionFetchPromise;
+}
+
+function prewarmVersion() {
+  getLatestVersionCached().catch(() => {});
+}
+
 function toJid(chatId) {
   if (!chatId) return chatId;
   return chatId.replace('@c.us', '@s.whatsapp.net');
@@ -58,21 +93,10 @@ class WhatsAppClient {
     }
   }
 
-  // Fetch WA version with a 2000ms timeout so we never block QR on a slow network
   async _ensureVersion() {
     if (!this._version) {
-      try {
-        const fetchPromise    = fetchLatestBaileysVersion();
-        const timeoutPromise  = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Version fetch timeout')), 2000)
-        );
-        const { version } = await Promise.race([fetchPromise, timeoutPromise]);
-        this._version = version || [2, 3000, 1043857760];
-        logger.info(`[WhatsApp:${this.sessionName}] WA version: ${this._version.join('.')}`);
-      } catch (_) {
-        this._version = [2, 3000, 1043857760];
-        logger.warn(`[WhatsApp:${this.sessionName}] Using fallback WA version.`);
-      }
+      this._version = await getLatestVersionCached();
+      logger.info(`[WhatsApp:${this.sessionName}] WA version: ${this._version.join('.')}`);
     }
     return this._version;
   }
@@ -94,7 +118,7 @@ class WhatsAppClient {
           clearTimeout(timer);
           if (cleanup) cleanup();
           resolve(qr || this.latestQR);
-        } else if (event === 'connected') {
+        } else if (event === 'connected' || event === 'closed') {
           clearTimeout(timer);
           if (cleanup) cleanup();
           resolve(null);
@@ -175,6 +199,7 @@ class WhatsAppClient {
     this.sock = sock;
 
     sock.ev.on('creds.update', async () => {
+      if (this.destroyed || this.sock !== sock) return;
       try {
         await this._saveCreds();
       } catch (err) {
@@ -183,22 +208,31 @@ class WhatsAppClient {
     });
 
     sock.ev.on('connection.update', async (update) => {
+      if (this.destroyed || this.sock !== sock) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
         try {
           const base64Png   = await QRCode.toDataURL(qr, { scale: 6 });
+          if (this.destroyed || this.sock !== sock) return;
           this.latestQR     = base64Png;
           this.status       = 'qr_ready';
           this.isReady      = false;
           if (this._qrExpireTimer) clearTimeout(this._qrExpireTimer);
           this._qrExpireTimer = setTimeout(() => {
+            if (this.destroyed || this.sock !== sock) return;
             if (this.latestQR === base64Png) {
               this.latestQR = null;
+              if (!this.isReady && this.status === 'qr_ready') {
+                this.status = 'qr_pending';
+                try {
+                  require('../controllers/qrController')
+                    .notifyStatusForSession(this.sessionName, 'qr_pending');
+                } catch (_) {}
+              }
             }
           }, 60_000);
           logger.info(`[WhatsApp:${this.sessionName}] QR ready — scan now`);
-          // Notify _waitForQR listeners immediately so init() returns with QR
           this._notifyQRListeners('qr', base64Png);
           try {
             require('../controllers/qrController')
@@ -210,15 +244,20 @@ class WhatsAppClient {
       }
 
       if (connection === 'connecting') {
-        this.status = 'connecting';
+        const nextStatus = this._hasValidSession() ? 'connecting' : 'qr_pending';
+        this.status = nextStatus;
         logger.info(`[WhatsApp:${this.sessionName}] Connecting...`);
         try {
           require('../controllers/qrController')
-            .notifyStatusForSession(this.sessionName, 'connecting');
+            .notifyStatusForSession(this.sessionName, nextStatus);
         } catch (_) {}
       }
 
       if (connection === 'open') {
+        if (this._qrExpireTimer) {
+          clearTimeout(this._qrExpireTimer);
+          this._qrExpireTimer = null;
+        }
         this.isReady            = true;
         this.latestQR           = null;
         this.status             = 'connected';
@@ -229,7 +268,6 @@ class WhatsAppClient {
         }
         logger.info(`[WhatsApp:${this.sessionName}] Connected ✓`);
 
-        // Ensure registered flag is saved in creds
         if (this._state?.creds && !this._state.creds.registered) {
           this._state.creds.registered = true;
           try {
@@ -237,7 +275,6 @@ class WhatsAppClient {
           } catch (_) {}
         }
 
-        // Notify _waitForQR listeners that we are connected (no QR needed)
         this._notifyQRListeners('connected', null);
         try {
           require('../controllers/qrController')
@@ -249,6 +286,10 @@ class WhatsAppClient {
       }
 
       if (connection === 'close') {
+        if (this._qrExpireTimer) {
+          clearTimeout(this._qrExpireTimer);
+          this._qrExpireTimer = null;
+        }
         this.isReady  = false;
         this.latestQR = null;
 
@@ -263,7 +304,6 @@ class WhatsAppClient {
           return;
         }
 
-        // Check if this is an intentional logout from WhatsApp (e.g. mobile app -> Linked Devices -> Log out)
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
         if (isLoggedOut) {
@@ -280,15 +320,19 @@ class WhatsAppClient {
           return;
         }
 
-        // For all other reasons (connectionClosed: 428, connectionLost: 408, timedOut: 408,
-        // restartRequired: 515, unavailableService: 503, badSession: 500, network drop, etc.):
-        // We MUST reconnect automatically without wiping auth or resetting session!
-        this.status = 'connecting';
-        this._reconnectAttempts++;
+        const hasSession = this._hasValidSession();
+        const isQrRefresh = !hasSession && statusCode !== DisconnectReason.restartRequired;
+        const nextStatus = isQrRefresh ? 'qr_pending' : 'connecting';
+        this.status = nextStatus;
 
-        // Exponential backoff: 1.5s, 3s, 6s, 12s, max 30s
-        const delay = statusCode === DisconnectReason.restartRequired
-          ? 1_500
+        if (isQrRefresh && reason.toLowerCase().includes('qr refs')) {
+          this._reconnectAttempts = 0;
+        } else {
+          this._reconnectAttempts++;
+        }
+
+        const delay = statusCode === DisconnectReason.restartRequired || isQrRefresh
+          ? 1_000
           : Math.min(1_500 * Math.pow(2, Math.min(this._reconnectAttempts - 1, 4)), 30_000);
 
         logger.info(
@@ -297,7 +341,7 @@ class WhatsAppClient {
 
         try {
           require('../controllers/qrController')
-            .notifyStatusForSession(this.sessionName, 'connecting');
+            .notifyStatusForSession(this.sessionName, nextStatus);
         } catch (_) {}
 
         if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
@@ -359,6 +403,8 @@ class WhatsAppClient {
     this.destroyed = true;
     this.isReady   = false;
     this.status    = 'disconnected';
+    this._notifyQRListeners('closed', null);
+    this._qrListeners.clear();
     if (this._qrExpireTimer) {
       clearTimeout(this._qrExpireTimer);
       this._qrExpireTimer = null;
@@ -428,4 +474,4 @@ function removeSession(name) {
   sessions.delete(name);
 }
 
-module.exports = { WhatsAppClient, getSession, removeSession, sessions };
+module.exports = { WhatsAppClient, getSession, removeSession, sessions, prewarmVersion };

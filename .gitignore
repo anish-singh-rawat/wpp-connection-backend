@@ -5,3 +5,4 @@ logs/
 *.log
 integrate.md
 .kiro
+.live.env

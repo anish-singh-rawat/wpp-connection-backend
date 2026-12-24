@@ -40,7 +40,7 @@ async function createDeviceHandler(req, res) {
     const device = await createDevice(label, ownership);
 
     require('./qrController').registerSessionToken(device.sessionName, device.token);
-    startNewSession(device.sessionName);
+    const session = await startNewSession(device.sessionName);
 
     logger.info(
       `[Device] Created: ${device.sessionName} (customerId: ${ownership.customerId})`
@@ -48,9 +48,15 @@ async function createDeviceHandler(req, res) {
 
     socketManager.emitDevicesUpdate();
 
+    const qr = session?.latestQR || null;
+    const status = session?.status || 'launching';
+    const isReady = session?.isReady || false;
+
     return res.status(201).json({
       success: true,
-      message: 'Device created. Connect to the SSE stream to receive the QR code.',
+      message: qr
+        ? 'Device created and QR code is ready.'
+        : 'Device created. Connect to the SSE stream to receive the QR code.',
       device: {
         token:                device.token,
         label:                device.label,
@@ -58,9 +64,11 @@ async function createDeviceHandler(req, res) {
         customerId:           device.customerId,
         subCustomerId:        device.subCustomerId,
         createdAt:            device.createdAt,
-        status:               'launching',
-        isReady:              false,
-        estimated_qr_seconds: 20,
+        status,
+        isReady,
+        qr,
+        hasQR:                Boolean(qr),
+        estimated_qr_seconds: qr ? 0 : 5,
         events_url:           `/devices/${device.token}/qrcode/events`,
         status_url:           `/devices/${device.token}/qrcode/status`,
         image_url:            `/devices/${device.token}/qrcode/image`,

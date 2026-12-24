@@ -1,6 +1,6 @@
 'use strict';
 
-const { WhatsAppClient, removeSession, sessions } = require('../whatsapp/client');
+const { WhatsAppClient, removeSession, sessions, prewarmVersion } = require('../whatsapp/client');
 const { listDevices } = require('./deviceRegistry');
 const logger = require('../utils/logger');
 
@@ -26,7 +26,7 @@ async function _onSessionReady(sessionName) {
 async function startSession(sessionName, attempt = 1) {
   if (launching.has(sessionName)) {
     logger.info(`[SessionMgr] "${sessionName}" already launching — skip.`);
-    return;
+    return sessions.get(sessionName);
   }
   launching.add(sessionName);
 
@@ -43,10 +43,11 @@ async function startSession(sessionName, attempt = 1) {
     require('../controllers/qrController').notifyStatusForSession(sessionName, 'launching');
   } catch (_) {}
 
-  session.init()
+  return session.init()
     .then(() => {
       launching.delete(sessionName);
       logger.info(`[SessionMgr] "${sessionName}" init() done — awaiting WS open.`);
+      return session;
     })
     .catch((err) => {
       launching.delete(sessionName);
@@ -63,6 +64,7 @@ async function startSession(sessionName, attempt = 1) {
       logger.info(`[SessionMgr] Retrying "${sessionName}" in ${delay / 1000}s...`);
       const t = setTimeout(() => startSession(sessionName, attempt + 1), delay);
       retryTimers.set(sessionName, t);
+      return cur || session;
     });
 }
 
@@ -72,6 +74,7 @@ function restartSession(sessionName) {
 }
 
 async function bootAllDevices() {
+  prewarmVersion();
   const devices = await listDevices();
   if (devices.length === 0) {
     logger.info('[SessionMgr] No registered devices. Use POST /devices to add one.');
@@ -95,7 +98,7 @@ async function bootAllDevices() {
 }
 
 function startNewSession(sessionName) {
-  startSession(sessionName);
+  return startSession(sessionName);
 }
 
 async function stopSession(sessionName, logoutFromWhatsApp = false) {

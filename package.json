@@ -10,12 +10,12 @@
     "seed": "node src/scripts/seed.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.23",
+    "@whiskeysockets/baileys": "^7.3.0",
     "bcrypt": "^5.1.1",
     "compression": "^1.8.1",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
-    "csv-parse": "^5.5.3",
+    "csv-parse": "^7.0.3",
     "dotenv": "^17.4.2",
     "express": "^4.18.2",
     "express-rate-limit": "^7.1.5",
@@ -23,7 +23,7 @@
     "hpp": "^0.2.3",
     "jsonwebtoken": "^9.0.2",
     "mime-types": "^2.1.35",
-    "mongoose": "9.6.2",
+    "mongoose": "^9.13.6",
     "morgan": "^1.10.1",
     "multer": "^2.1.1",
     "qrcode": "^1.5.4",
@@ -38,9 +38,9 @@
     "node": ">=18.0.0"
   },
   "allowScripts": {
-    "@whiskeysockets/baileys@6.7.23": true,
     "fsevents@2.3.3": true,
-    "protobufjs@7.6.5": true,
-    "bcrypt@5.1.1": true
+    "bcrypt@5.1.1": true,
+    "@whiskeysockets/baileys@7.3.0": true,
+    "protobufjs@7.6.6": true
   }
 }
