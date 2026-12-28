@@ -84,8 +84,10 @@ async function bootAllDevices() {
 
   try {
     const { registerSessionToken } = require('../controllers/qrController');
+    const socketManager = require('./socketManager');
     for (const device of devices) {
       registerSessionToken(device.sessionName, device.token);
+      socketManager.registerDeviceMeta(device);
     }
   } catch (_) {}
 

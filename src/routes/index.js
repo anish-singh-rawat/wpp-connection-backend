@@ -14,6 +14,13 @@ const {
 } = require('../controllers/deviceController');
 
 const {
+  listDeviceGroups,
+  getGroupMessages,
+  sendGroupMessageHandler,
+  getGroupMessageMedia,
+} = require('../controllers/groupController');
+
+const {
   resolveDevice,
   qrEventStream,
   getQRStatus,
@@ -178,6 +185,11 @@ router.post  ('/devices',        authenticateJWT, allRoles, createDeviceHandler)
 router.get   ('/devices',        authenticateJWT, allRoles, listDevicesHandler);
 router.get   ('/devices/:token', authenticateJWT, allRoles, getDeviceHandler);
 router.delete('/devices/:token', authenticateJWT, allRoles, deleteDeviceHandler);
+
+router.get ('/devices/:token/groups',                              authenticateJWT, allRoles, listDeviceGroups);
+router.get ('/devices/:token/groups/:groupId/messages',            authenticateJWT, allRoles, getGroupMessages);
+router.get ('/devices/:token/groups/:groupId/messages/:messageId/media', authenticateQR, allRoles, getGroupMessageMedia);
+router.post('/devices/:token/groups/:groupId/send',                authenticateJWT, allRoles, sendGroupMessageHandler);
 
 router.get('/devices/:token/qrcode/events', authenticateQR, resolveDevice, qrEventStream);
 router.get('/devices/:token/qrcode/status', authenticateQR, resolveDevice, getQRStatus);

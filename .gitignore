@@ -6,3 +6,4 @@ logs/
 integrate.md
 .kiro
 .live.env
+/config

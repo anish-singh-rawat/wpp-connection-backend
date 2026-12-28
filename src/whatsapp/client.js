@@ -3,6 +3,7 @@
 const path   = require('path');
 const fs     = require('fs');
 const QRCode = require('qrcode');
+const mime   = require('mime-types');
 
 const {
   makeWASocket,
@@ -10,11 +11,207 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
+  downloadMediaMessage,
   Browsers,
 } = require('@whiskeysockets/baileys');
 
 const config = require('../config');
 const logger = require('../utils/logger');
+const GroupMessage = require('../models/GroupMessage');
+const Device = require('../models/Device');
+
+function toJid(chatId) {
+  if (!chatId) return chatId;
+  return chatId.replace('@c.us', '@s.whatsapp.net');
+}
+
+function extractPhoneNumber(jid) {
+  if (!jid || typeof jid !== 'string') return null;
+  const userPart = jid.split('@')[0] || '';
+  return userPart.split(':')[0] || null;
+}
+
+function toTimestampDate(raw) {
+  if (!raw) return new Date();
+  if (raw instanceof Date) return raw;
+  if (typeof raw === 'number') return new Date(raw * 1000);
+  if (typeof raw === 'string') {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? new Date(parsed * 1000) : new Date(raw);
+  }
+  if (typeof raw.toNumber === 'function') return new Date(raw.toNumber() * 1000);
+  if (typeof raw.low === 'number') return new Date(raw.low * 1000);
+  return new Date();
+}
+
+function unwrapMessage(message) {
+  let current = message;
+  for (let i = 0; i < 4 && current; i++) {
+    if (current.ephemeralMessage?.message) current = current.ephemeralMessage.message;
+    else if (current.viewOnceMessage?.message) current = current.viewOnceMessage.message;
+    else if (current.viewOnceMessageV2?.message) current = current.viewOnceMessageV2.message;
+    else if (current.viewOnceMessageV2Extension?.message) current = current.viewOnceMessageV2Extension.message;
+    else if (current.documentWithCaptionMessage?.message) current = current.documentWithCaptionMessage.message;
+    else break;
+  }
+  return current;
+}
+
+function toNumberSafe(raw) {
+  if (!raw) return 0;
+  if (typeof raw === 'number') return raw;
+  if (typeof raw === 'string') return Number(raw) || 0;
+  if (typeof raw.toNumber === 'function') return raw.toNumber();
+  if (typeof raw.low === 'number') return raw.low;
+  return 0;
+}
+
+function pickExtension(mimeType = '', fileName = '', type = '') {
+  if (fileName && fileName.includes('.')) {
+    const ext = path.extname(fileName).replace('.', '').toLowerCase();
+    if (/^[a-z0-9]{1,10}$/.test(ext)) return ext;
+  }
+  const cleanMime = String(mimeType).split(';')[0].trim();
+  const fromMime = cleanMime ? mime.extension(cleanMime) : '';
+  if (fromMime) return fromMime;
+  if (type === 'audio' || type === 'voice') return 'ogg';
+  if (type === 'image') return 'jpg';
+  if (type === 'sticker') return 'webp';
+  if (type === 'video') return 'mp4';
+  if (type === 'document') return 'bin';
+  return 'bin';
+}
+
+function serializeMediaRef(rawMsg) {
+  const unwrapped = unwrapMessage(rawMsg?.message);
+  if (!unwrapped) return '';
+  const mediaKeyName = ['imageMessage', 'stickerMessage', 'videoMessage', 'audioMessage', 'documentMessage']
+    .find((k) => unwrapped[k]);
+  if (!mediaKeyName) return '';
+  const payload = {
+    key: {
+      remoteJid: rawMsg.key?.remoteJid || '',
+      id: rawMsg.key?.id || '',
+      fromMe: Boolean(rawMsg.key?.fromMe),
+    },
+    message: {
+      [mediaKeyName]: unwrapped[mediaKeyName],
+    },
+  };
+  return JSON.stringify(payload, (_k, v) => {
+    if (v && (Buffer.isBuffer(v) || v instanceof Uint8Array)) {
+      return { __b64: Buffer.from(v).toString('base64') };
+    }
+    if (v && v.type === 'Buffer' && Array.isArray(v.data)) {
+      return { __b64: Buffer.from(v.data).toString('base64') };
+    }
+    return v;
+  });
+}
+
+function deserializeMediaRef(refStr) {
+  if (!refStr) return null;
+  return JSON.parse(refStr, (_k, v) => {
+    if (v && typeof v === 'object' && typeof v.__b64 === 'string' && Object.keys(v).length === 1) {
+      return Buffer.from(v.__b64, 'base64');
+    }
+    return v;
+  });
+}
+
+function extractMessageContent(rawMessage) {
+  const message = unwrapMessage(rawMessage);
+  if (!message) return { body: '', type: 'system', hasMedia: false };
+  if (message.conversation) return { body: message.conversation, type: 'text', hasMedia: false };
+  if (message.extendedTextMessage?.text) return { body: message.extendedTextMessage.text, type: 'text', hasMedia: false };
+  if (message.imageMessage) {
+    const m = message.imageMessage;
+    return {
+      body: m.caption || '[Image]',
+      type: 'image',
+      hasMedia: true,
+      mediaMimeType: m.mimetype || 'image/jpeg',
+      mediaFileName: `image.${pickExtension(m.mimetype || 'image/jpeg', '', 'image')}`,
+      mediaSize: toNumberSafe(m.fileLength),
+    };
+  }
+  if (message.stickerMessage) {
+    const m = message.stickerMessage;
+    return {
+      body: '[Sticker]',
+      type: 'sticker',
+      hasMedia: true,
+      mediaMimeType: m.mimetype || 'image/webp',
+      mediaFileName: 'sticker.webp',
+      mediaSize: toNumberSafe(m.fileLength),
+    };
+  }
+  if (message.videoMessage) {
+    const m = message.videoMessage;
+    return {
+      body: m.caption || '[Video]',
+      type: 'video',
+      hasMedia: true,
+      mediaMimeType: m.mimetype || 'video/mp4',
+      mediaFileName: `video.${pickExtension(m.mimetype || 'video/mp4', '', 'video')}`,
+      mediaSize: toNumberSafe(m.fileLength),
+      mediaDuration: toNumberSafe(m.seconds),
+    };
+  }
+  if (message.audioMessage) {
+    const m = message.audioMessage;
+    const isVoice = Boolean(m.ptt);
+    const mimeType = m.mimetype || 'audio/ogg; codecs=opus';
+    return {
+      body: isVoice ? '[Voice message]' : '[Audio]',
+      type: isVoice ? 'voice' : 'audio',
+      hasMedia: true,
+      mediaMimeType: mimeType,
+      mediaFileName: `${isVoice ? 'voice' : 'audio'}.${pickExtension(mimeType, '', 'audio')}`,
+      mediaSize: toNumberSafe(m.fileLength),
+      mediaDuration: toNumberSafe(m.seconds),
+    };
+  }
+  if (message.documentMessage) {
+    const m = message.documentMessage;
+    const mimeType = m.mimetype || 'application/octet-stream';
+    const fileName = m.fileName || `document.${pickExtension(mimeType, '', 'document')}`;
+    return {
+      body: m.caption || fileName,
+      type: mimeType === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf') ? 'pdf' : 'document',
+      hasMedia: true,
+      mediaMimeType: mimeType,
+      mediaFileName: fileName,
+      mediaSize: toNumberSafe(m.fileLength),
+    };
+  }
+  if (message.contactMessage) return { body: message.contactMessage.displayName || '[Contact]', type: 'contact', hasMedia: false };
+  if (message.locationMessage) return { body: message.locationMessage.name || '[Location]', type: 'location', hasMedia: false };
+  if (message.pollCreationMessage?.name) return { body: `[Poll] ${message.pollCreationMessage.name}`, type: 'poll', hasMedia: false };
+  if (message.pollCreationMessageV3?.name) return { body: `[Poll] ${message.pollCreationMessageV3.name}`, type: 'poll', hasMedia: false };
+  if (
+    message.protocolMessage ||
+    message.senderKeyDistributionMessage ||
+    message.reactionMessage ||
+    (message.messageContextInfo && Object.keys(message).length === 1)
+  ) {
+    return { body: '', type: 'system', hasMedia: false };
+  }
+  return { body: '', type: 'other', hasMedia: false };
+}
+
+function formatGroup(g) {
+  return {
+    id: g.id,
+    subject: g.subject || g.id,
+    description: g.desc || '',
+    owner: g.owner || null,
+    creation: g.creation ? new Date(g.creation * 1000).toISOString() : null,
+    participantCount: Array.isArray(g.participants) ? g.participants.length : 0,
+    announce: Boolean(g.announce),
+    restrict: Boolean(g.restrict),
+  };
+}
 
 
 const P = require('pino');
@@ -55,11 +252,6 @@ function prewarmVersion() {
   getLatestVersionCached().catch(() => {});
 }
 
-function toJid(chatId) {
-  if (!chatId) return chatId;
-  return chatId.replace('@c.us', '@s.whatsapp.net');
-}
-
 class WhatsAppClient {
   constructor(sessionName) {
     this.sessionName     = sessionName;
@@ -76,8 +268,134 @@ class WhatsAppClient {
     this._qrListeners = new Set();
     this._reconnectTimer = null;
     this._reconnectAttempts = 0;
+    this._groupsCache = null;
+    this._groupsCacheAt = 0;
+    this._deviceMeta = null;
 
     this.authDir = path.resolve(config.whatsapp.sessionPath, this.sessionName);
+  }
+
+  async downloadGroupMediaBuffer(mediaRefStr) {
+    this._assertReady();
+    const rawMsg = deserializeMediaRef(mediaRefStr);
+    if (!rawMsg?.message) return null;
+    return downloadMediaMessage(
+      rawMsg,
+      'buffer',
+      {},
+      {
+        logger: baileysLogger,
+        reuploadRequest: this.sock.updateMediaMessage,
+      }
+    );
+  }
+
+  async _getDeviceMeta() {
+    if (this._deviceMeta) return this._deviceMeta;
+    const device = await Device.findOne({ sessionName: this.sessionName })
+      .select('token customerId subCustomerId')
+      .lean();
+    if (device) {
+      this._deviceMeta = device;
+    }
+    return this._deviceMeta;
+  }
+
+  _mapGroupMessage(msg, meta) {
+    const groupJid = msg?.key?.remoteJid;
+    const messageId = msg?.key?.id;
+    if (!groupJid || !groupJid.endsWith('@g.us') || !messageId) return null;
+
+    const content = extractMessageContent(msg.message);
+    if (!content.body || content.type === 'system') return null;
+
+    const fromMe = Boolean(msg.key.fromMe);
+    const senderJid = fromMe
+      ? (this.sock?.user?.id || '')
+      : (msg.key.participant || msg.participant || msg.key.participantAlt || '');
+    const senderName = fromMe
+      ? (this.sock?.user?.name || 'You')
+      : (msg.pushName || extractPhoneNumber(senderJid) || 'Member');
+
+    return {
+      sessionName: this.sessionName,
+      deviceToken: meta.token,
+      customerId: meta.customerId || null,
+      subCustomerId: meta.subCustomerId || null,
+      groupJid,
+      messageId,
+      senderJid,
+      senderName,
+      fromMe,
+      body: content.body,
+      type: content.type,
+      hasMedia: Boolean(content.hasMedia),
+      mediaMimeType: content.mediaMimeType || '',
+      mediaFileName: content.mediaFileName || '',
+      mediaSize: content.mediaSize || 0,
+      mediaDuration: content.mediaDuration || 0,
+      mediaRef: content.hasMedia ? serializeMediaRef(msg) : '',
+      timestamp: toTimestampDate(msg.messageTimestamp),
+    };
+  }
+
+  async _persistGroupMessages(messages, emitLive = false) {
+    if (!Array.isArray(messages) || messages.length === 0) return;
+    const meta = await this._getDeviceMeta();
+    if (!meta?.token) return;
+
+    const docs = [];
+    for (const msg of messages) {
+      const mapped = this._mapGroupMessage(msg, meta);
+      if (mapped) docs.push(mapped);
+    }
+    if (docs.length === 0) return;
+
+    const ops = docs.map((doc) => ({
+      updateOne: {
+        filter: {
+          sessionName: doc.sessionName,
+          groupJid: doc.groupJid,
+          messageId: doc.messageId,
+        },
+        update: { $setOnInsert: doc },
+        upsert: true,
+      },
+    }));
+
+    try {
+      const socketManager = require('../services/socketManager');
+      const chunkSize = 250;
+      let totalUpserted = 0;
+
+      for (let start = 0; start < ops.length; start += chunkSize) {
+        const opChunk = ops.slice(start, start + chunkSize);
+        const docChunk = docs.slice(start, start + chunkSize);
+        const result = await GroupMessage.bulkWrite(opChunk, { ordered: false });
+        const upsertedIds = result?.upsertedIds || {};
+        const upsertedIndices = Object.keys(upsertedIds);
+        totalUpserted += upsertedIndices.length;
+
+        if (emitLive && upsertedIndices.length > 0) {
+          for (const idx of upsertedIndices) {
+            const doc = docChunk[Number(idx)];
+            if (doc) {
+              const { mediaRef, ...publicDoc } = doc;
+              socketManager.emitGroupMessage(meta.token, {
+                ...publicDoc,
+                mediaReady: Boolean(publicDoc.hasMedia),
+              });
+            }
+          }
+        }
+      }
+
+      if (!emitLive && totalUpserted > 0) {
+        socketManager.emitGroupsSynced(meta.token, totalUpserted);
+      }
+    } catch (err) {
+      logger.warn(`[WhatsApp:${this.sessionName}] GroupMessage persist warning: ${err.message}`);
+    }
   }
 
   // Check if there is a valid registered session on disk
@@ -190,7 +508,7 @@ class WhatsAppClient {
       retryRequestDelayMs:          2_000,
       markOnlineOnConnect:          true,
       generateHighQualityLinkPreview: false,
-      syncFullHistory:              false,
+      syncFullHistory:              true,
       fireInitQueries:              true,
       maxMsgRetryCount:             5,
       emitOwnEvents:                true,
@@ -205,6 +523,39 @@ class WhatsAppClient {
       } catch (err) {
         logger.error(`[WhatsApp:${this.sessionName}] Error saving creds: ${err.message}`);
       }
+    });
+
+    sock.ev.on('messaging-history.set', async ({ messages }) => {
+      if (this.destroyed || this.sock !== sock) return;
+      if (!Array.isArray(messages) || messages.length === 0) return;
+      try {
+        await this._persistGroupMessages(messages, false);
+        logger.info(`[WhatsApp:${this.sessionName}] Synced group history batch (${messages.length} msgs)`);
+      } catch (err) {
+        logger.warn(`[WhatsApp:${this.sessionName}] History sync error: ${err.message}`);
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (this.destroyed || this.sock !== sock) return;
+      if (!Array.isArray(messages) || messages.length === 0) return;
+      try {
+        await this._persistGroupMessages(messages, type === 'notify');
+      } catch (err) {
+        logger.warn(`[WhatsApp:${this.sessionName}] messages.upsert error: ${err.message}`);
+      }
+    });
+
+    sock.ev.on('groups.update', () => {
+      if (this.destroyed || this.sock !== sock) return;
+      this._groupsCache = null;
+      this._groupsCacheAt = 0;
+    });
+
+    sock.ev.on('group-participants.update', () => {
+      if (this.destroyed || this.sock !== sock) return;
+      this._groupsCache = null;
+      this._groupsCacheAt = 0;
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -261,6 +612,8 @@ class WhatsAppClient {
         this.isReady            = true;
         this.latestQR           = null;
         this.status             = 'connected';
+        this._groupsCache       = null;
+        this._groupsCacheAt     = 0;
         this._reconnectAttempts = 0;
         if (this._reconnectTimer) {
           clearTimeout(this._reconnectTimer);
@@ -382,6 +735,41 @@ class WhatsAppClient {
     }
   }
 
+  getDeviceInfo() {
+    const user = this.sock?.user || null;
+    return {
+      phoneNumber: extractPhoneNumber(user?.id),
+      pushName: user?.name || null,
+    };
+  }
+
+  async getGroups(forceRefresh = false) {
+    this._assertReady();
+    if (!forceRefresh && this._groupsCache && Date.now() - this._groupsCacheAt < 15_000) {
+      return this._groupsCache;
+    }
+    const participating = await this.sock.groupFetchAllParticipating();
+    const groups = Object.values(participating || {}).map(formatGroup);
+    this._groupsCache = groups;
+    this._groupsCacheAt = Date.now();
+    return groups;
+  }
+
+  async getGroupMetadata(groupJid) {
+    this._assertReady();
+    if (this._groupsCache && Date.now() - this._groupsCacheAt < 60_000) {
+      const cached = this._groupsCache.find((g) => g.id === groupJid);
+      if (cached) return cached;
+    }
+    const metadata = await this.sock.groupMetadata(groupJid);
+    return formatGroup(metadata);
+  }
+
+  async sendGroupMessage(groupJid, text) {
+    this._assertReady();
+    return this.sock.sendMessage(groupJid, { text });
+  }
+
   onMessage(handler) {}
 
   async logout() {
@@ -414,6 +802,8 @@ class WhatsAppClient {
       this._reconnectTimer = null;
     }
     this.latestQR = null;
+    this._groupsCache = null;
+    this._groupsCacheAt = 0;
     if (this.sock) {
       try {
         this.sock.ev.removeAllListeners();

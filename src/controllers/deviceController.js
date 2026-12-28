@@ -5,6 +5,7 @@ const path = require('path');
 const { createDevice, getDevice, listDevices, deleteDevice } = require('../services/deviceRegistry');
 const { startNewSession, stopSession } = require('../services/sessionManager');
 const { getSession } = require('../whatsapp/client');
+const GroupMessage = require('../models/GroupMessage');
 const socketManager = require('../services/socketManager');
 const config = require('../config');
 const logger = require('../utils/logger');
@@ -40,13 +41,14 @@ async function createDeviceHandler(req, res) {
     const device = await createDevice(label, ownership);
 
     require('./qrController').registerSessionToken(device.sessionName, device.token);
+    socketManager.registerDeviceMeta(device);
     const session = await startNewSession(device.sessionName);
 
     logger.info(
       `[Device] Created: ${device.sessionName} (customerId: ${ownership.customerId})`
     );
 
-    socketManager.emitDevicesUpdate();
+    socketManager.emitDevicesUpdate(device);
 
     const qr = session?.latestQR || null;
     const status = session?.status || 'launching';
@@ -122,6 +124,15 @@ async function getDeviceHandler(req, res) {
     }
 
     const session = getSession(device.sessionName);
+    const info = session?.getDeviceInfo ? session.getDeviceInfo() : {};
+    let groupCount = 0;
+    if (session?.isReady && session?.sock) {
+      try {
+        const groups = await session.getGroups(false);
+        groupCount = groups.length;
+      } catch (_) {}
+    }
+
     return res.json({
       success: true,
       device: {
@@ -133,6 +144,9 @@ async function getDeviceHandler(req, res) {
         createdAt:     device.createdAt,
         status:        session?.status || 'unknown',
         isReady:       session?.isReady || false,
+        phoneNumber:   info.phoneNumber || null,
+        pushName:      info.pushName || null,
+        groupCount,
         events_url:    `/devices/${device.token}/qrcode/events`,
         status_url:    `/devices/${device.token}/qrcode/status`,
         image_url:     `/devices/${device.token}/qrcode/image`,
@@ -170,11 +184,13 @@ async function deleteDeviceHandler(req, res) {
       logger.warn(`[Device] Could not remove session folder "${sessionFolder}": ${err.message}`);
     }
 
+    await GroupMessage.deleteMany({ sessionName: device.sessionName });
     await deleteDevice(token);
+    socketManager.unregisterDeviceMeta(token, device.sessionName);
 
     logger.info(`[Device] Deleted: ${device.sessionName} by user ${req.user.userId}`);
 
-    socketManager.emitDevicesUpdate();
+    socketManager.emitDevicesUpdate(device);
 
     return res.json({ success: true, message: `Device "${device.label}" removed.` });
   } catch (err) {
