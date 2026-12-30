@@ -19,7 +19,8 @@ function getStorage() {
       }
       return null;
     }
-    const opts = { keyFilename: config.gcs.keyFile };
+    const credentials = JSON.parse(fs.readFileSync(config.gcs.keyFile, 'utf8'));
+    const opts = { credentials };
     if (config.gcs.projectId) opts.projectId = config.gcs.projectId;
     storageClient = new Storage(opts);
     return storageClient;

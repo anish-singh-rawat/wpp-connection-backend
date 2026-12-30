@@ -203,8 +203,20 @@ async function optionalJWT(req, res, next) {
 async function authenticateQR(req, res, next) {
   try {
     const authHeader = req.headers.authorization;
-    let rawToken = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
+    const xApiKey = req.headers['x-api-key'];
+    const bearerValue = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
+    const queryApiKey = req.query.api_key || null;
 
+    const isApiToken =
+      (bearerValue && bearerValue.startsWith('wpp_')) ||
+      (xApiKey && xApiKey.startsWith('wpp_')) ||
+      (queryApiKey && queryApiKey.startsWith('wpp_'));
+
+    if (isApiToken) {
+      return authenticateApiToken(req, res, next);
+    }
+
+    let rawToken = bearerValue;
     if (!rawToken) {
       rawToken = req.query.token || null;
     }

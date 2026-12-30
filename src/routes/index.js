@@ -185,19 +185,19 @@ router.post('/api-tokens/:customerId/regenerate',  authenticateJWT, onlySuperAdm
 router.post('/api-tokens/:customerId/enable',      authenticateJWT, onlySuperAdmin, enableToken);
 router.post('/api-tokens/:customerId/disable',     authenticateJWT, onlySuperAdmin, disableToken);
 
-router.post  ('/devices',        authenticateJWT, allRoles, createDeviceHandler);
-router.get   ('/devices',        authenticateJWT, allRoles, listDevicesHandler);
-router.get   ('/devices/:token', authenticateJWT, allRoles, getDeviceHandler);
-router.delete('/devices/:token', authenticateJWT, allRoles, deleteDeviceHandler);
+router.post  ('/devices',        authenticateEither, allRoles, createDeviceHandler);
+router.get   ('/devices',        authenticateEither, allRoles, listDevicesHandler);
+router.get   ('/devices/:token', authenticateEither, allRoles, getDeviceHandler);
+router.delete('/devices/:token', authenticateEither, allRoles, deleteDeviceHandler);
 
-router.get('/settings', authenticateJWT, superAdminOrCustomer, getSettings);
-router.put('/settings', authenticateJWT, superAdminOrCustomer, updateSettings);
+router.get('/settings', authenticateEither, superAdminOrCustomer, getSettings);
+router.put('/settings', authenticateEither, superAdminOrCustomer, updateSettings);
 
-router.get   ('/devices/:token/groups',                                  authenticateJWT, allRoles, listDeviceGroups);
-router.get   ('/devices/:token/groups/:groupId/messages',                authenticateJWT, allRoles, getGroupMessages);
+router.get   ('/devices/:token/groups',                                  authenticateEither, allRoles, listDeviceGroups);
+router.get   ('/devices/:token/groups/:groupId/messages',                authenticateEither, allRoles, getGroupMessages);
 router.get   ('/devices/:token/groups/:groupId/messages/:messageId/media', authenticateQR, allRoles, getGroupMessageMedia);
-router.delete('/devices/:token/groups/:groupId/messages/:messageId/media', authenticateJWT, allRoles, deleteGroupMessageMedia);
-router.post  ('/devices/:token/groups/:groupId/send',                    authenticateJWT, allRoles, sendGroupMessageHandler);
+router.delete('/devices/:token/groups/:groupId/messages/:messageId/media', authenticateEither, allRoles, deleteGroupMessageMedia);
+router.post  ('/devices/:token/groups/:groupId/send',                    authenticateEither, allRoles, sendGroupMessageHandler);
 
 router.get('/devices/:token/qrcode/events', authenticateQR, resolveDevice, qrEventStream);
 router.get('/devices/:token/qrcode/status', authenticateQR, resolveDevice, getQRStatus);

@@ -13,6 +13,11 @@ let io = null;
 const deviceMetaByToken = new Map();
 const tokenBySession = new Map();
 
+const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
 const allowedOrigins = [
   'https://digiwppconnect-frontend.digibysr.in',
   'https://www.digiwppconnect-frontend.digibysr.in',
@@ -34,6 +39,7 @@ const allowedOrigins = [
   'http://168.144.144.141:3001',
   'http://168.144.144.141:8086',
   'http://168.144.144.141:8080',
+  ...extraOrigins,
 ];
 
 function registerDeviceMeta(device) {
@@ -106,6 +112,31 @@ function init(httpServer) {
 
   io.use(async (socket, next) => {
     const rawJwt = socket.handshake.auth?.token || socket.handshake.query?.token;
+    if (rawJwt && rawJwt.startsWith('wpp_')) {
+      try {
+        const customers = await User.find({
+          role: 'CUSTOMER',
+          apiTokenStatus: 'enabled',
+          isActive: true,
+          status: 'active',
+        }).select('+apiTokenHash role email parentCustomerId');
+        for (const customer of customers) {
+          if (customer.apiTokenHash && await customer.compareApiToken(rawJwt)) {
+            socket.data.user = {
+              userId: customer._id.toString(),
+              email: customer.email,
+              role: customer.role,
+              parentCustomerId: null,
+            };
+            return next();
+          }
+        }
+        return next(new Error('Unauthorized'));
+      } catch (_) {
+        return next(new Error('Unauthorized'));
+      }
+    }
+
     if (rawJwt && config.auth.jwtSecret) {
       try {
         const decoded = jwt.verify(rawJwt, config.auth.jwtSecret);
@@ -131,6 +162,31 @@ function init(httpServer) {
       socket.handshake.auth?.apiKey ||
       socket.handshake.headers?.['x-api-key'] ||
       socket.handshake.query?.api_key;
+    if (key && key.startsWith('wpp_')) {
+      try {
+        const customers = await User.find({
+          role: 'CUSTOMER',
+          apiTokenStatus: 'enabled',
+          isActive: true,
+          status: 'active',
+        }).select('+apiTokenHash role email parentCustomerId');
+        for (const customer of customers) {
+          if (customer.apiTokenHash && await customer.compareApiToken(key)) {
+            socket.data.user = {
+              userId: customer._id.toString(),
+              email: customer.email,
+              role: customer.role,
+              parentCustomerId: null,
+            };
+            return next();
+          }
+        }
+        return next(new Error('Unauthorized'));
+      } catch (_) {
+        return next(new Error('Unauthorized'));
+      }
+    }
+
     if (config.auth.apiKey && key && key === config.auth.apiKey) {
       socket.data.isApiKey = true;
       return next();
