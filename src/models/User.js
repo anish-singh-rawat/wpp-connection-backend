@@ -70,6 +70,12 @@ const userSchema = new mongoose.Schema(
       type: Number,
       default: 100, 
     },
+    groupImageUploadDelayMinutes: {
+      type: Number,
+      default: 5,
+      min: 0,
+      max: 1440,
+    },
   },
   {
     timestamps: true,

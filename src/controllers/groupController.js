@@ -4,15 +4,24 @@ const { getSession } = require('../whatsapp/client');
 const { getDevice } = require('../services/deviceRegistry');
 const GroupMessage = require('../models/GroupMessage');
 const socketManager = require('../services/socketManager');
+const gcsService = require('../services/gcsService');
 const { buildTenantFilter } = require('../utils/tenantHelpers');
 const logger = require('../utils/logger');
 
-function serializeGroupMessage(doc) {
+async function serializeGroupMessage(doc) {
   if (!doc) return doc;
-  const { mediaRef, ...rest } = doc;
+  const { mediaRef, gcsObjectPath, ...rest } = doc;
+  let gcsUrl = rest.gcsUrl || '';
+  if (gcsObjectPath && rest.gcsUploadStatus === 'uploaded' && gcsService.isConfigured()) {
+    try {
+      gcsUrl = await gcsService.getSignedReadUrl(gcsObjectPath);
+    } catch (_) {}
+  }
   return {
     ...rest,
-    mediaReady: Boolean(rest.hasMedia),
+    gcsUrl,
+    hasGcsFile: Boolean(gcsObjectPath),
+    mediaReady: Boolean(rest.hasMedia || gcsUrl),
   };
 }
 
@@ -144,7 +153,7 @@ async function getGroupMessages(req, res) {
 
     const hasMore = rawMessages.length > limit;
     const sliced = hasMore ? rawMessages.slice(0, limit) : rawMessages;
-    const messages = sliced.reverse().map(serializeGroupMessage);
+    const messages = await Promise.all(sliced.reverse().map(serializeGroupMessage));
 
     const session = getSession(device.sessionName);
     let group = null;
@@ -236,7 +245,7 @@ async function sendGroupMessageHandler(req, res) {
 
     return res.status(201).json({
       success: true,
-      message: serializeGroupMessage(saved),
+      message: await serializeGroupMessage(saved),
     });
   } catch (err) {
     logger.error(`[Groups] sendGroupMessageHandler error: ${err.message}`);
@@ -328,9 +337,81 @@ async function getGroupMessageMedia(req, res) {
   }
 }
 
+async function deleteGroupMessageMedia(req, res) {
+  try {
+    const device = await getAuthorizedDevice(req);
+    const groupId = decodeURIComponent(req.params.groupId || '');
+    const messageId = decodeURIComponent(req.params.messageId || '');
+
+    if (!groupId || !groupId.endsWith('@g.us') || !messageId) {
+      return res.status(400).json({ success: false, error: 'Invalid media parameters.' });
+    }
+
+    const doc = await GroupMessage.findOne({
+      sessionName: device.sessionName,
+      deviceToken: device.token,
+      groupJid: groupId,
+      messageId,
+    })
+      .select('gcsObjectPath gcsUrl gcsUploadStatus hasMedia')
+      .lean();
+
+    if (!doc) {
+      return res.status(404).json({ success: false, error: 'Message not found.' });
+    }
+
+    if (doc.gcsObjectPath) {
+      await gcsService.deleteObject(doc.gcsObjectPath);
+    }
+
+    const updated = await GroupMessage.findOneAndUpdate(
+      { _id: doc._id },
+      {
+        $set: {
+          gcsObjectPath: '',
+          gcsUrl: '',
+          gcsUploadStatus: 'deleted',
+          gcsUploadAt: null,
+          gcsUploadedAt: null,
+          gcsError: '',
+          mediaRef: '',
+          hasMedia: false,
+          body: '[Image deleted]',
+        },
+      },
+      { returnDocument: 'after' }
+    ).lean();
+
+    socketManager.emitGroupMedia(device.token, {
+      groupJid: groupId,
+      messageId,
+      gcsUrl: '',
+      gcsUploadStatus: 'deleted',
+      gcsUploadAt: null,
+      gcsUploadedAt: null,
+      hasMedia: false,
+      hasGcsFile: false,
+      mediaReady: false,
+      body: '[Image deleted]',
+    });
+
+    logger.info(`[Groups] Deleted media from GCS & DB: ${messageId}`);
+
+    return res.json({
+      success: true,
+      message: 'Image deleted from Google Bucket and database.',
+      data: await serializeGroupMessage(updated),
+    });
+  } catch (err) {
+    logger.error(`[Groups] deleteGroupMessageMedia error: ${err.message}`);
+    return res.status(err.status || 500).json({ success: false, error: err.message });
+  }
+}
+
 module.exports = {
   listDeviceGroups,
   getGroupMessages,
   sendGroupMessageHandler,
   getGroupMessageMedia,
+  deleteGroupMessageMedia,
 };

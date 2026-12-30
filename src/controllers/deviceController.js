@@ -6,6 +6,7 @@ const { createDevice, getDevice, listDevices, deleteDevice } = require('../servi
 const { startNewSession, stopSession } = require('../services/sessionManager');
 const { getSession } = require('../whatsapp/client');
 const GroupMessage = require('../models/GroupMessage');
+const gcsService = require('../services/gcsService');
 const socketManager = require('../services/socketManager');
 const config = require('../config');
 const logger = require('../utils/logger');
@@ -182,6 +183,20 @@ async function deleteDeviceHandler(req, res) {
       }
     } catch (err) {
       logger.warn(`[Device] Could not remove session folder "${sessionFolder}": ${err.message}`);
+    }
+
+    if (gcsService.isConfigured()) {
+      const gcsDocs = await GroupMessage.find({
+        sessionName: device.sessionName,
+        gcsObjectPath: { $ne: '' },
+      })
+        .select('gcsObjectPath')
+        .lean();
+      for (const doc of gcsDocs) {
+        await gcsService.deleteObject(doc.gcsObjectPath).catch((err) => {
+          logger.warn(`[Device] Could not delete GCS object "${doc.gcsObjectPath}": ${err.message}`);
+        });
+      }
     }
 
     await GroupMessage.deleteMany({ sessionName: device.sessionName });

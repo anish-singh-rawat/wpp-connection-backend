@@ -13,6 +13,7 @@ const config = require('./config');
 const logger = require('./utils/logger');
 const queue = require('./services/messageQueue');
 const { bootAllDevices, shutdownAll } = require('./services/sessionManager');
+const { startScheduler, stopScheduler } = require('./services/groupImageScheduler');
 const routes = require('./routes');
 const socketManager = require('./services/socketManager');
 
@@ -142,6 +143,8 @@ async function bootstrap() {
 
     socketManager.init(server);
 
+    startScheduler();
+
     bootAllDevices();
 
   } catch (err) {
@@ -153,6 +156,7 @@ async function bootstrap() {
 
 async function shutdown(signal) {
   logger.info(`[Server] ${signal} received. Shutting down...`);
+  stopScheduler();
   await shutdownAll();
   await mongoose.disconnect();
   logger.info('[Server] MongoDB disconnected.');

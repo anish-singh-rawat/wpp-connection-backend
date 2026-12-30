@@ -1,5 +1,7 @@
 'use strict';
 
+const path = require('path');
+
 if (process.env.NODE_ENV === 'production') {
   const required = ['MONGODB_URL', 'JWT_SECRET'];
   const missing = required.filter((k) => !process.env[k]);
@@ -32,6 +34,19 @@ const config = {
     sessionName:    process.env.WA_SESSION    || 'default-session',
     sessionPath:    process.env.SESSION_PATH  || './sessions',
     disableInbox:   process.env.DISABLE_INBOX === 'true',
+  },
+
+  gcs: {
+    projectId: process.env.GOOGLE_CLOUD_PROJECT_ID || '',
+    bucketName: process.env.GOOGLE_CLOUD_BUCKET_NAME || process.env.GCS_BUCKET_NAME || '',
+    keyFile: (process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.GCS_KEY_FILE)
+      ? path.resolve(
+          __dirname,
+          '../..',
+          process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.GCS_KEY_FILE
+        )
+      : path.resolve(__dirname, '../../config/gcs-key.json'),
+    signedUrlExpiresDays: parseInt(process.env.GCS_SIGNED_URL_DAYS, 10) || 7,
   },
 
   messaging: {

@@ -19,6 +19,7 @@ const config = require('../config');
 const logger = require('../utils/logger');
 const GroupMessage = require('../models/GroupMessage');
 const Device = require('../models/Device');
+const User = require('../models/User');
 
 function toJid(chatId) {
   if (!chatId) return chatId;
@@ -339,15 +340,91 @@ class WhatsAppClient {
     };
   }
 
+  async _getCustomerUploadDelayMinutes(customerId) {
+    if (!customerId) return 5;
+    try {
+      const customer = await User.findById(customerId)
+        .select('groupImageUploadDelayMinutes')
+        .lean();
+      if (typeof customer?.groupImageUploadDelayMinutes === 'number') {
+        return Math.max(0, Math.min(1440, customer.groupImageUploadDelayMinutes));
+      }
+    } catch (_) {}
+    return 5;
+  }
+
+  async _handleRevokedMessage(groupJid, revokedMessageId) {
+    if (!groupJid || !groupJid.endsWith('@g.us') || !revokedMessageId) return;
+    try {
+      const meta = await this._getDeviceMeta();
+      const updated = await GroupMessage.findOneAndUpdate(
+        {
+          sessionName: this.sessionName,
+          groupJid,
+          messageId: revokedMessageId,
+          gcsUploadStatus: { $in: ['none', 'pending', 'uploading'] },
+        },
+        {
+          $set: {
+            gcsUploadStatus: 'revoked',
+            gcsUploadAt: null,
+            mediaRef: '',
+            hasMedia: false,
+            body: '[Deleted by sender]',
+          },
+        },
+        { returnDocument: 'after' }
+      ).lean();
+
+      if (updated && meta?.token) {
+        logger.info(`[WhatsApp:${this.sessionName}] Group message revoked before upload: ${revokedMessageId}`);
+        const socketManager = require('../services/socketManager');
+        socketManager.emitGroupMedia(meta.token, {
+          groupJid,
+          messageId: revokedMessageId,
+          gcsUploadStatus: 'revoked',
+          gcsUploadAt: null,
+          gcsUrl: '',
+          hasMedia: false,
+          body: '[Deleted by sender]',
+        });
+      }
+    } catch (err) {
+      logger.warn(`[WhatsApp:${this.sessionName}] Revoke handling error: ${err.message}`);
+    }
+  }
+
   async _persistGroupMessages(messages, emitLive = false) {
     if (!Array.isArray(messages) || messages.length === 0) return;
     const meta = await this._getDeviceMeta();
     if (!meta?.token) return;
 
+    const delayMinutes = emitLive
+      ? await this._getCustomerUploadDelayMinutes(meta.customerId)
+      : null;
+
     const docs = [];
+    let shouldTriggerImmediateUpload = false;
+
     for (const msg of messages) {
+      const proto = unwrapMessage(msg?.message)?.protocolMessage;
+      if (proto && (proto.type === 0 || proto.type === 'REVOKE') && proto.key?.id) {
+        await this._handleRevokedMessage(msg.key?.remoteJid || proto.key.remoteJid, proto.key.id);
+        continue;
+      }
+
       const mapped = this._mapGroupMessage(msg, meta);
-      if (mapped) docs.push(mapped);
+      if (!mapped) continue;
+
+      if (emitLive && mapped.type === 'image' && mapped.hasMedia && mapped.mediaRef) {
+        mapped.gcsUploadStatus = 'pending';
+        mapped.gcsUploadAt = new Date(Date.now() + delayMinutes * 60_000);
+        if (delayMinutes === 0) {
+          shouldTriggerImmediateUpload = true;
+        }
+      }
+
+      docs.push(mapped);
     }
     if (docs.length === 0) return;
 
@@ -367,6 +444,7 @@ class WhatsAppClient {
       const socketManager = require('../services/socketManager');
       const chunkSize = 250;
       let totalUpserted = 0;
+      let insertedImageCount = 0;
 
       for (let start = 0; start < ops.length; start += chunkSize) {
         const opChunk = ops.slice(start, start + chunkSize);
@@ -380,6 +458,7 @@ class WhatsAppClient {
           for (const idx of upsertedIndices) {
             const doc = docChunk[Number(idx)];
             if (doc) {
+              if (doc.gcsUploadStatus === 'pending') insertedImageCount++;
               const { mediaRef, ...publicDoc } = doc;
               socketManager.emitGroupMessage(meta.token, {
                 ...publicDoc,
@@ -392,6 +471,10 @@ class WhatsAppClient {
 
       if (!emitLive && totalUpserted > 0) {
         socketManager.emitGroupsSynced(meta.token, totalUpserted);
+      }
+
+      if (shouldTriggerImmediateUpload && insertedImageCount > 0) {
+        require('../services/groupImageScheduler').triggerNow();
       }
     } catch (err) {
       logger.warn(`[WhatsApp:${this.sessionName}] GroupMessage persist warning: ${err.message}`);
@@ -543,6 +626,18 @@ class WhatsAppClient {
         await this._persistGroupMessages(messages, type === 'notify');
       } catch (err) {
         logger.warn(`[WhatsApp:${this.sessionName}] messages.upsert error: ${err.message}`);
+      }
+    });
+
+    sock.ev.on('messages.update', async (updates) => {
+      if (this.destroyed || this.sock !== sock) return;
+      if (!Array.isArray(updates) || updates.length === 0) return;
+      for (const item of updates) {
+        const stubType = item?.update?.messageStubType;
+        const isRevoke = stubType === 1 || stubType === 'REVOKE' || item?.update?.message === null;
+        if (isRevoke && item?.key?.remoteJid && item?.key?.id) {
+          await this._handleRevokedMessage(item.key.remoteJid, item.key.id);
+        }
       }
     });
 
