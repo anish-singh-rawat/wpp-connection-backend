@@ -13,11 +13,6 @@ let io = null;
 const deviceMetaByToken = new Map();
 const tokenBySession = new Map();
 
-const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
-
 const allowedOrigins = [
   'https://digiwppconnect-frontend.digibysr.in',
   'https://www.digiwppconnect-frontend.digibysr.in',
@@ -39,7 +34,7 @@ const allowedOrigins = [
   'http://168.144.144.141:3001',
   'http://168.144.144.141:8086',
   'http://168.144.144.141:8080',
-  ...extraOrigins,
+  "http://localhost:9091",
 ];
 
 function registerDeviceMeta(device) {
