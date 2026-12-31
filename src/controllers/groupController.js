@@ -60,19 +60,46 @@ async function listDeviceGroups(req, res) {
     const statsMap = new Map(stats.map((s) => [s._id, s]));
 
     let groups = [];
+    let rateLimited = false;
+    let retryAfterSeconds = 0;
+
     if (session?.isReady && session?.sock) {
-      const liveGroups = await session.getGroups(forceRefresh);
-      groups = liveGroups.map((g) => {
-        const stat = statsMap.get(g.id);
-        return {
-          ...g,
-          messageCount: stat?.messageCount || 0,
-          lastMessage: stat?.lastMessage || '',
-          lastMessageAt: stat?.lastMessageAt || null,
-          lastSender: stat?.lastSender || '',
-          lastFromMe: stat?.lastFromMe || false,
-        };
-      });
+      try {
+        const liveGroups = await session.getGroups(forceRefresh);
+        groups = liveGroups.map((g) => {
+          const stat = statsMap.get(g.id);
+          return {
+            ...g,
+            messageCount: stat?.messageCount || 0,
+            lastMessage: stat?.lastMessage || '',
+            lastMessageAt: stat?.lastMessageAt || null,
+            lastSender: stat?.lastSender || '',
+            lastFromMe: stat?.lastFromMe || false,
+          };
+        });
+      } catch (err) {
+        if (err.code === 'RATE_OVERLIMIT' || err.status === 429 || String(err.message).toLowerCase().includes('rate-overlimit')) {
+          rateLimited = true;
+          retryAfterSeconds = err.retryAfterSeconds || 60;
+          groups = stats.map((stat) => ({
+            id: stat._id,
+            subject: stat._id,
+            description: '',
+            owner: null,
+            creation: null,
+            participantCount: 0,
+            announce: false,
+            restrict: false,
+            messageCount: stat.messageCount,
+            lastMessage: stat.lastMessage,
+            lastMessageAt: stat.lastMessageAt,
+            lastSender: stat.lastSender,
+            lastFromMe: stat.lastFromMe,
+          }));
+        } else {
+          throw err;
+        }
+      }
     } else {
       groups = stats.map((stat) => ({
         id: stat._id,
@@ -116,6 +143,13 @@ async function listDeviceGroups(req, res) {
       },
       count: groups.length,
       groups,
+      ...(rateLimited
+        ? {
+            rateLimited: true,
+            retryAfterSeconds,
+            warning: 'WhatsApp rate limit active — showing stored groups. Retry shortly.',
+          }
+        : {}),
     });
   } catch (err) {
     logger.error(`[Groups] listDeviceGroups error: ${err.message}`);

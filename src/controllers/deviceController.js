@@ -126,13 +126,7 @@ async function getDeviceHandler(req, res) {
 
     const session = getSession(device.sessionName);
     const info = session?.getDeviceInfo ? session.getDeviceInfo() : {};
-    let groupCount = 0;
-    if (session?.isReady && session?.sock) {
-      try {
-        const groups = await session.getGroups(false);
-        groupCount = groups.length;
-      } catch (_) {}
-    }
+    const groupCount = Array.isArray(session?._groupsCache) ? session._groupsCache.length : 0;
 
     return res.json({
       success: true,

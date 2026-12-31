@@ -253,6 +253,18 @@ function prewarmVersion() {
   getLatestVersionCached().catch(() => {});
 }
 
+const GROUPS_CACHE_TTL_MS = 5 * 60_000;
+const GROUPS_FORCE_REFRESH_MIN_INTERVAL_MS = 15_000;
+const GROUPS_RATE_LIMIT_BASE_MS = 60_000;
+const GROUPS_RATE_LIMIT_MAX_MS = 5 * 60_000;
+
+function isRateLimitError(err) {
+  if (!err) return false;
+  const msg = String(err.message || err).toLowerCase();
+  const status = err.output?.statusCode || err.data || err.statusCode;
+  return msg.includes('rate-overlimit') || status === 429;
+}
+
 class WhatsAppClient {
   constructor(sessionName) {
     this.sessionName     = sessionName;
@@ -271,6 +283,9 @@ class WhatsAppClient {
     this._reconnectAttempts = 0;
     this._groupsCache = null;
     this._groupsCacheAt = 0;
+    this._groupsFetchPromise = null;
+    this._groupsCooldownUntil = 0;
+    this._groupsRateLimitHits = 0;
     this._deviceMeta = null;
 
     this.authDir = path.resolve(config.whatsapp.sessionPath, this.sessionName);
@@ -641,16 +656,33 @@ class WhatsAppClient {
       }
     });
 
-    sock.ev.on('groups.update', () => {
+    sock.ev.on('groups.update', (updates) => {
       if (this.destroyed || this.sock !== sock) return;
-      this._groupsCache = null;
-      this._groupsCacheAt = 0;
+      if (Array.isArray(updates) && this._groupsCache) {
+        const byId = new Map(this._groupsCache.map((g) => [g.id, g]));
+        for (const u of updates) {
+          if (!u?.id) continue;
+          const existing = byId.get(u.id);
+          if (existing) {
+            if (u.subject !== undefined) existing.subject = u.subject;
+            if (u.desc !== undefined) existing.description = u.desc;
+            if (u.announce !== undefined) existing.announce = Boolean(u.announce);
+            if (u.restrict !== undefined) existing.restrict = Boolean(u.restrict);
+          }
+        }
+      }
     });
 
-    sock.ev.on('group-participants.update', () => {
-      if (this.destroyed || this.sock !== sock) return;
-      this._groupsCache = null;
-      this._groupsCacheAt = 0;
+    sock.ev.on('group-participants.update', ({ id, participants, action }) => {
+      if (this.destroyed || this.sock !== sock || !this._groupsCache || !id) return;
+      const existing = this._groupsCache.find((g) => g.id === id);
+      if (existing && Array.isArray(participants)) {
+        if (action === 'add') {
+          existing.participantCount = (existing.participantCount || 0) + participants.length;
+        } else if (action === 'remove') {
+          existing.participantCount = Math.max(0, (existing.participantCount || 0) - participants.length);
+        }
+      }
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -707,8 +739,9 @@ class WhatsAppClient {
         this.isReady            = true;
         this.latestQR           = null;
         this.status             = 'connected';
-        this._groupsCache       = null;
         this._groupsCacheAt     = 0;
+        this._groupsCooldownUntil = 0;
+        this._groupsRateLimitHits = 0;
         this._reconnectAttempts = 0;
         if (this._reconnectTimer) {
           clearTimeout(this._reconnectTimer);
@@ -840,24 +873,94 @@ class WhatsAppClient {
 
   async getGroups(forceRefresh = false) {
     this._assertReady();
-    if (!forceRefresh && this._groupsCache && Date.now() - this._groupsCacheAt < 15_000) {
+
+    const now = Date.now();
+    const hasCache = Array.isArray(this._groupsCache);
+    const cacheAge = now - this._groupsCacheAt;
+
+    if (now < this._groupsCooldownUntil) {
+      if (hasCache) return this._groupsCache;
+      const err = new Error('WhatsApp rate limit active. Please retry shortly.');
+      err.code = 'RATE_OVERLIMIT';
+      err.status = 429;
+      err.retryAfterSeconds = Math.ceil((this._groupsCooldownUntil - now) / 1000);
+      throw err;
+    }
+
+    if (hasCache && !forceRefresh && cacheAge < GROUPS_CACHE_TTL_MS) {
       return this._groupsCache;
     }
-    const participating = await this.sock.groupFetchAllParticipating();
-    const groups = Object.values(participating || {}).map(formatGroup);
-    this._groupsCache = groups;
-    this._groupsCacheAt = Date.now();
-    return groups;
+
+    if (hasCache && forceRefresh && cacheAge < GROUPS_FORCE_REFRESH_MIN_INTERVAL_MS) {
+      return this._groupsCache;
+    }
+
+    if (this._groupsFetchPromise) {
+      return this._groupsFetchPromise;
+    }
+
+    this._groupsFetchPromise = (async () => {
+      try {
+        const participating = await this.sock.groupFetchAllParticipating();
+        const groups = Object.values(participating || {}).map(formatGroup);
+        this._groupsCache = groups;
+        this._groupsCacheAt = Date.now();
+        this._groupsRateLimitHits = 0;
+        this._groupsCooldownUntil = 0;
+        return groups;
+      } catch (err) {
+        if (isRateLimitError(err)) {
+          this._groupsRateLimitHits = Math.min(this._groupsRateLimitHits + 1, 4);
+          const cooldownMs = Math.min(
+            GROUPS_RATE_LIMIT_BASE_MS * Math.pow(2, this._groupsRateLimitHits - 1),
+            GROUPS_RATE_LIMIT_MAX_MS
+          );
+          this._groupsCooldownUntil = Date.now() + cooldownMs;
+          logger.warn(
+            `[WhatsApp:${this.sessionName}] groupFetchAllParticipating rate-overlimit — cooling down for ${Math.round(cooldownMs / 1000)}s`
+          );
+          if (Array.isArray(this._groupsCache)) {
+            return this._groupsCache;
+          }
+          const wrapped = new Error('WhatsApp rate limit active. Please retry shortly.');
+          wrapped.code = 'RATE_OVERLIMIT';
+          wrapped.status = 429;
+          wrapped.retryAfterSeconds = Math.ceil(cooldownMs / 1000);
+          throw wrapped;
+        }
+        throw err;
+      } finally {
+        this._groupsFetchPromise = null;
+      }
+    })();
+
+    return this._groupsFetchPromise;
   }
 
   async getGroupMetadata(groupJid) {
     this._assertReady();
-    if (this._groupsCache && Date.now() - this._groupsCacheAt < 60_000) {
+    if (Array.isArray(this._groupsCache)) {
       const cached = this._groupsCache.find((g) => g.id === groupJid);
-      if (cached) return cached;
+      if (cached && (Date.now() - this._groupsCacheAt < GROUPS_CACHE_TTL_MS || Date.now() < this._groupsCooldownUntil)) {
+        return cached;
+      }
     }
-    const metadata = await this.sock.groupMetadata(groupJid);
-    return formatGroup(metadata);
+    try {
+      const metadata = await this.sock.groupMetadata(groupJid);
+      const formatted = formatGroup(metadata);
+      if (Array.isArray(this._groupsCache)) {
+        const idx = this._groupsCache.findIndex((g) => g.id === groupJid);
+        if (idx >= 0) this._groupsCache[idx] = formatted;
+        else this._groupsCache.push(formatted);
+      }
+      return formatted;
+    } catch (err) {
+      if (Array.isArray(this._groupsCache)) {
+        const cached = this._groupsCache.find((g) => g.id === groupJid);
+        if (cached) return cached;
+      }
+      throw err;
+    }
   }
 
   async sendGroupMessage(groupJid, text) {
